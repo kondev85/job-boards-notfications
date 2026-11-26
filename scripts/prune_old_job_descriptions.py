@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["psycopg[binary]>=3.2,<4"]
 # ///
-"""Preview or clear descriptions for old, closed, untouched jobs.
+"""Preview or clear descriptions for old, untouched jobs.
 
 Dry-run is the default. Use --apply only after reviewing the count and estimated
 description bytes. Job rows and their non-description metadata are preserved.
@@ -21,7 +21,6 @@ ELIGIBLE_WHERE = """
     j.description_text IS NOT NULL
     AND j.published_at < %s
     AND j.published_at_source = 'provider'
-    AND j.closed_at IS NOT NULL
     AND NOT EXISTS (
         SELECT 1 FROM job_matches m WHERE m.job_id = j.job_id
     )
@@ -101,7 +100,7 @@ def _human_bytes(value: int) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Clear descriptions from old, closed jobs with no match, recommendation, "
+            "Clear descriptions from old jobs with no match, recommendation, "
             "or user-interaction history. Dry-run unless --apply is supplied."
         )
     )

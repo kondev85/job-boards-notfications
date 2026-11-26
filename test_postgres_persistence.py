@@ -3150,11 +3150,15 @@ def test_old_description_cleanup_is_dry_run_first_and_preserves_history():
 
             cutoff = datetime(2026, 9, 1, tzinfo=timezone.utc)
             count, byte_count = description_cleanup._summary(conn, cutoff)
-            assert count == 1
+            assert count == 2
             assert byte_count > 0
             assert conn.execute(
                 "SELECT description_text FROM jobs WHERE job_id = %s",
                 (eligible_id,),
+            ).fetchone()[0] == "large description payload"
+            assert conn.execute(
+                "SELECT description_text FROM jobs WHERE job_id = %s",
+                (open_id,),
             ).fetchone()[0] == "large description payload"
 
             with conn.transaction():
@@ -3163,9 +3167,12 @@ def test_old_description_cleanup_is_dry_run_first_and_preserves_history():
                 )
             assert (cleared_count, cleared_bytes) == (count, byte_count)
             assert conn.execute(
-                "SELECT description_text FROM jobs WHERE job_id = %s",
-                (eligible_id,),
-            ).fetchone()[0] is None
+                """
+                SELECT count(*) FROM jobs
+                WHERE job_id = ANY(%s) AND description_text IS NULL
+                """,
+                ([eligible_id, open_id],),
+            ).fetchone()[0] == 2
 
             protected_ids = (
                 viewed_id,
@@ -3173,7 +3180,6 @@ def test_old_description_cleanup_is_dry_run_first_and_preserves_history():
                 matched_id,
                 reviewed_id,
                 recommended_id,
-                open_id,
                 undated_id,
                 cutoff_id,
             )

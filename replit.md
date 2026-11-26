@@ -294,9 +294,9 @@ ignored by git; the durable source of truth is the PostgreSQL
 
 Use the separate PostgreSQL cleanup command to reclaim description storage without
 deleting job rows. The default is a read-only preview. It only selects jobs with a
-provider-supplied publication date before the cutoff that are confirmed closed and
-have no match, recommendation, or user-interaction history. Missing or inferred
-publication dates are left alone.
+provider-supplied publication date before the cutoff and no match, recommendation,
+review, or user-interaction history. Open and closed jobs both qualify. Missing or
+inferred publication dates are left alone.
 
 ```bash
 # Preview eligible jobs and estimated description bytes:
