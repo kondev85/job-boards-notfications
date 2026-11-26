@@ -19,6 +19,7 @@ import json
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 from contextlib import contextmanager
@@ -29,8 +30,11 @@ from urllib.error import HTTPError
 
 import psycopg
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+
 import job_boards
 import postgres_persistence as persistence
+import prune_old_job_descriptions as description_cleanup
 
 
 def _with_fetch(payload, fn):
@@ -3034,6 +3038,152 @@ def test_profile_generation_failure_preserves_existing_profile():
                 (persistence.KONSTANTIN_EMAIL,),
             ).fetchone()
             assert current == original
+
+
+def test_old_description_cleanup_is_dry_run_first_and_preserves_history():
+    with _temporary_postgres() as dsn:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(persistence.SCHEMA_SQL)
+            with conn.cursor() as cur:
+                board_id = persistence._ensure_board(
+                    cur,
+                    "ashby",
+                    "acme",
+                    datetime(2026, 10, 1, tzinfo=timezone.utc),
+                )
+            user_id = conn.execute(
+                """
+                INSERT INTO users (name, email)
+                VALUES ('Cleanup Test', 'cleanup@example.test')
+                RETURNING user_id
+                """
+            ).fetchone()[0]
+
+            def add_job(external_id: str, *, published_at, source="provider", closed=True):
+                return conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        board_id, ats, external_id, title, published_at,
+                        published_at_source, description_text, closed_at
+                    )
+                    VALUES (%s, 'ashby', %s, 'Old role', %s, %s,
+                            'large description payload',
+                            CASE WHEN %s THEN %s ELSE NULL END)
+                    RETURNING job_id
+                    """,
+                    (
+                        board_id,
+                        external_id,
+                        published_at,
+                        source,
+                        closed,
+                        datetime(2026, 10, 1, tzinfo=timezone.utc),
+                    ),
+                ).fetchone()[0]
+
+            old = datetime(2026, 8, 20, tzinfo=timezone.utc)
+            eligible_id = add_job("eligible", published_at=old)
+            viewed_id = add_job("viewed", published_at=old)
+            history_id = add_job("history", published_at=old)
+            matched_id = add_job("matched", published_at=old)
+            reviewed_id = add_job("reviewed", published_at=old)
+            recommended_id = add_job("recommended", published_at=old)
+            open_id = add_job("open", published_at=old, closed=False)
+            undated_id = add_job("undated", published_at=old, source="first_seen")
+            cutoff_id = add_job(
+                "at-cutoff",
+                published_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO user_job_state (user_id, job_id, status, viewed_at)
+                VALUES (%s, %s, 'viewed', now())
+                """,
+                (user_id, viewed_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO user_job_status_history (user_id, job_id, status)
+                VALUES (%s, %s, 'saved')
+                """,
+                (user_id, history_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_matches (user_id, job_id, match_status)
+                VALUES (%s, %s, 'rejected')
+                """,
+                (user_id, matched_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_profile_reviews (
+                    user_id, job_id, profile_source_hash, job_source_hash,
+                    prompt_version, gemini_model
+                )
+                VALUES (%s, %s, 'profile', 'job', 'v1', 'test')
+                """,
+                (user_id, reviewed_id),
+            )
+            recommendation_run_id = conn.execute(
+                """
+                INSERT INTO profile_recommendation_runs (
+                    user_id, profile_source_hash, candidate_floor, top_n,
+                    candidate_count, shortlist_hash, model_name, model_version
+                )
+                VALUES (%s, 'profile', 70, 5, 1, 'shortlist', 'test', 'v1')
+                RETURNING run_id
+                """,
+                (user_id,),
+            ).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO profile_recommendation_items (
+                    run_id, user_id, job_id, job_source_hash,
+                    prompt_version, gemini_model, reviewed_at
+                )
+                VALUES (%s, %s, %s, 'job', 'v1', 'test', now())
+                """,
+                (recommendation_run_id, user_id, recommended_id),
+            )
+
+            cutoff = datetime(2026, 9, 1, tzinfo=timezone.utc)
+            count, byte_count = description_cleanup._summary(conn, cutoff)
+            assert count == 1
+            assert byte_count > 0
+            assert conn.execute(
+                "SELECT description_text FROM jobs WHERE job_id = %s",
+                (eligible_id,),
+            ).fetchone()[0] == "large description payload"
+
+            with conn.transaction():
+                cleared_count, cleared_bytes = description_cleanup._clear(
+                    conn, cutoff
+                )
+            assert (cleared_count, cleared_bytes) == (count, byte_count)
+            assert conn.execute(
+                "SELECT description_text FROM jobs WHERE job_id = %s",
+                (eligible_id,),
+            ).fetchone()[0] is None
+
+            protected_ids = (
+                viewed_id,
+                history_id,
+                matched_id,
+                reviewed_id,
+                recommended_id,
+                open_id,
+                undated_id,
+                cutoff_id,
+            )
+            assert conn.execute(
+                """
+                SELECT count(*) FROM jobs
+                WHERE job_id = ANY(%s) AND description_text IS NOT NULL
+                """,
+                (list(protected_ids),),
+            ).fetchone()[0] == len(protected_ids)
 
 
 if __name__ == "__main__":

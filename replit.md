@@ -290,6 +290,26 @@ Every daily run writes an operator-friendly failed-board snapshot to
 ignored by git; the durable source of truth is the PostgreSQL
 `daily_import_run_boards` table.
 
+### Periodic cleanup of old job descriptions
+
+Use the separate PostgreSQL cleanup command to reclaim description storage without
+deleting job rows. The default is a read-only preview. It only selects jobs with a
+provider-supplied publication date before the cutoff that are confirmed closed and
+have no match, recommendation, or user-interaction history. Missing or inferred
+publication dates are left alone.
+
+```bash
+# Preview eligible jobs and estimated description bytes:
+uv run scripts/prune_old_job_descriptions.py --before 2026-09-01
+
+# Clear only those descriptions after reviewing the preview:
+uv run scripts/prune_old_job_descriptions.py --before 2026-09-01 --apply
+```
+
+The job rows, links, metadata, and history remain. PostgreSQL may reuse the freed
+space without reducing the database file size immediately; do not run `VACUUM FULL`
+as part of this routine cleanup.
+
 To list the failures from the latest run:
 
 ```bash
