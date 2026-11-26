@@ -2225,6 +2225,86 @@ def test_hibob_fetch_uses_required_header_and_allows_empty_feed():
     assert job_boards.SOURCES["hibob"]["registry_only"] is True
 
 
+def test_hibob_recent_board_check_requires_a_dated_posting_within_30_days():
+    from datetime import timedelta
+
+    original = job_boards.fetch_hibob_jobs
+    now = datetime.now(timezone.utc)
+    try:
+        job_boards.fetch_hibob_jobs = lambda slug: [
+            {"publishedAt": (now - timedelta(days=3)).isoformat()}
+        ]
+        recent = job_boards.inspect_hibob_board("tenant")
+        assert recent["hasRecentJob"] is True
+        assert recent["totalJobs"] == 1
+
+        job_boards.fetch_hibob_jobs = lambda slug: [
+            {"publishedAt": (now - timedelta(days=31)).isoformat()}
+        ]
+        stale = job_boards.inspect_hibob_board("tenant")
+        assert stale["hasRecentJob"] is False
+
+        job_boards.fetch_hibob_jobs = lambda slug: [{"publishedAt": None}]
+        undated = job_boards.inspect_hibob_board("tenant")
+        assert undated["hasRecentJob"] is False
+
+        job_boards.fetch_hibob_jobs = lambda slug: []
+        empty = job_boards.inspect_hibob_board("tenant")
+        assert empty["hasRecentJob"] is False
+    finally:
+        job_boards.fetch_hibob_jobs = original
+
+
+def test_hibob_tenant_extraction_uses_subdomain():
+    assert job_boards._hibob_tenant_from_url(
+        "https://BVGroup.careers.hibob.com/api/job-ad"
+    ) == "bvgroup"
+    assert job_boards._hibob_tenant_from_url(
+        "https://careers.hibob.com/api/job-ad"
+    ) is None
+    assert job_boards._hibob_tenant_from_url(
+        "https://example.com/bvgroup"
+    ) is None
+
+
+def test_hibob_discovery_excludes_boards_without_recent_dated_jobs():
+    original_candidates = job_boards._hibob_candidates_from_wayback
+    original_inspect = job_boards.inspect_hibob_board
+    original_read_boards = job_boards._read_boards
+    try:
+        job_boards._hibob_candidates_from_wayback = lambda: {
+            "recent": "recent",
+            "stale": "stale",
+            "undated": "undated",
+            "empty": "empty",
+        }
+        job_boards._read_boards = lambda path: {}
+        job_boards.inspect_hibob_board = lambda slug, recent_days: {
+            "live": True,
+            "hasRecentJob": slug == "recent",
+        }
+        assert job_boards.discover_hibob_boards() == ["recent"]
+    finally:
+        job_boards._hibob_candidates_from_wayback = original_candidates
+        job_boards.inspect_hibob_board = original_inspect
+        job_boards._read_boards = original_read_boards
+
+
+def test_hibob_refresh_runs_despite_registry_only_flag():
+    original_read = job_boards._read_boards
+    original_discover = job_boards.discover_hibob_boards
+    original_write = job_boards._write_json_atomic
+    try:
+        job_boards._read_boards = lambda path: {}
+        job_boards.discover_hibob_boards = lambda: ["bvgroup"]
+        job_boards._write_json_atomic = lambda path, data: None
+        assert job_boards.load_boards(True, ["hibob"]) == {"hibob": ["bvgroup"]}
+    finally:
+        job_boards._read_boards = original_read
+        job_boards.discover_hibob_boards = original_discover
+        job_boards._write_json_atomic = original_write
+
+
 def test_hibob_board_validation_distinguishes_401_from_404():
     original_fetch = job_boards.fetch
     try:
@@ -2295,20 +2375,23 @@ def test_hibob_pacing_is_shared_across_tenant_subdomains():
         job_boards._NEXT_REQUEST_AT.update(original_schedule)
 
 
-def test_hibob_discovery_keeps_inconclusive_401_candidate():
-    original_wayback = job_boards.candidates_from_wayback
-    original_board_exists = job_boards.board_exists
+def test_hibob_discovery_excludes_unavailable_candidate():
+    original_wayback = job_boards._hibob_candidates_from_wayback
+    original_inspect = job_boards.inspect_hibob_board
     original_read_boards = job_boards._read_boards
     try:
-        job_boards.candidates_from_wayback = lambda domains, since_days=None: {
+        job_boards._hibob_candidates_from_wayback = lambda: {
             "tenant": "tenant"
         }
-        job_boards.board_exists = lambda ats, slug: None
         job_boards._read_boards = lambda path: {}
-        assert job_boards.discover_boards("hibob") == ["tenant"]
+        job_boards.inspect_hibob_board = lambda slug, recent_days: {
+            "live": False,
+            "error": "401",
+        }
+        assert job_boards.discover_boards("hibob") == []
     finally:
-        job_boards.candidates_from_wayback = original_wayback
-        job_boards.board_exists = original_board_exists
+        job_boards._hibob_candidates_from_wayback = original_wayback
+        job_boards.inspect_hibob_board = original_inspect
         job_boards._read_boards = original_read_boards
 
 

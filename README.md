@@ -47,6 +47,18 @@ previously known boards, and newly cached boards. Automatically discovered board
 in the gitignored runtime cache; `boards.seed.json` remains the small manually verified
 fallback committed with the project.
 
+HiBob discovery extracts tenant names from `*.careers.hibob.com` hostnames and checks the
+public job feed. It keeps a tenant only when at least one posting has a provider-supplied
+publication date within the last 30 days; empty, stale, undated, and unavailable feeds
+are excluded, including entries previously present in the cache. Run:
+
+```bash
+uv run job_boards.py --ats hibob --refresh-boards --discover-only
+```
+
+The verified `bvgroup` HiBob tenant is included as a candidate, so it is checked by the
+same rule. Never infer a publication date for an undated HiBob posting.
+
 Recommended PostgreSQL workflow:
 
 ```bash

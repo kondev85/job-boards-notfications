@@ -49,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import unescape
 from pathlib import Path
 
@@ -2505,6 +2505,29 @@ def hibob_board_exists(slug: str) -> bool | None:
     return isinstance(payload.get("jobAdDetails"), list)
 
 
+def inspect_hibob_board(slug: str, recent_days: int = 30) -> dict:
+    """Check whether a HiBob board has a dated posting within the recent window."""
+    jobs = fetch_hibob_jobs(slug)
+    published = [
+        parsed
+        for item in jobs
+        if (value := _provider_datetime(item.get("publishedAt")))
+        and (parsed := datetime.fromisoformat(value))
+    ]
+    newest = max(published, default=None)
+    if newest is not None and newest.tzinfo is None:
+        newest = newest.replace(tzinfo=timezone.utc)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=recent_days)
+    recent = newest is not None and newest >= cutoff
+    return {
+        "slug": slug,
+        "live": True,
+        "totalJobs": len(jobs),
+        "newestPostedAt": newest.isoformat() if newest else None,
+        "hasRecentJob": recent,
+    }
+
+
 def rippling_board_url(slug: str) -> str:
     return (
         "https://ats.rippling.com/api/v2/board/"
@@ -2863,6 +2886,101 @@ def _add(seen: dict[str, str], url: str) -> None:
     slug = slug_from_url(url)
     if slug:
         seen.setdefault(slug.lower(), slug)
+
+
+def _hibob_tenant_from_url(url: str) -> str | None:
+    """Extract a HiBob tenant slug from a tenant-specific careers hostname."""
+    hostname = (urllib.parse.urlparse(url).hostname or "").lower()
+    suffix = ".careers.hibob.com"
+    if not hostname.endswith(suffix):
+        return None
+    tenant = hostname[:-len(suffix)]
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", tenant):
+        return None
+    return tenant
+
+
+def _hibob_candidates_from_wayback(since_days: int | None = None) -> dict[str, str]:
+    """Collect tenant subdomains, which generic path-based discovery cannot see."""
+    domain = SOURCES["hibob"]["domains"][0]
+    window = ""
+    if since_days is not None:
+        start = datetime.now(timezone.utc) - timedelta(days=since_days)
+        window = f"&from={start:%Y%m%d}"
+    rows = json.loads(fetch(
+        WAYBACK_CDX.format(domain=domain) + window,
+        timeout=300,
+        retries=3,
+    ))
+    candidates: dict[str, str] = {}
+    for row in rows[1:]:
+        if not row:
+            continue
+        tenant = _hibob_tenant_from_url(row[0])
+        if tenant:
+            candidates.setdefault(tenant.lower(), tenant)
+    return candidates
+
+
+def discover_hibob_boards(
+    recent_days: int = 30,
+    concurrency: int = 4,
+) -> list[str]:
+    """Return only HiBob tenants with at least one dated recent job."""
+    candidates: dict[str, str] = {}
+    errors = []
+    # Verified tenant whose host was found manually; include it in each fresh
+    # discovery, but still require current feed evidence before returning it.
+    candidates["bvgroup"] = "bvgroup"
+    try:
+        for key, value in _hibob_candidates_from_wayback().items():
+            candidates.setdefault(key, value)
+    except Exception as exc:
+        errors.append(f"Wayback: {exc}")
+
+    # Include known tenants as candidates, but never retain them without fresh
+    # feed evidence. This prevents old cache entries from being called active.
+    for path in (BOARDS_SEED, BOARDS_CACHE):
+        for slug in _read_boards(path).get("hibob", []):
+            candidates.setdefault(slug.lower(), slug)
+    if not candidates and errors:
+        raise RuntimeError("; ".join(errors))
+
+    print(
+        f"hibob: checking recent postings for {len(candidates)} tenant candidates "
+        f"(last {recent_days} days)",
+        file=sys.stderr,
+    )
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = {
+            pool.submit(inspect_hibob_board, slug, recent_days): slug
+            for slug in candidates.values()
+        }
+        reports = {}
+        for checked, future in enumerate(as_completed(futures), 1):
+            slug = futures[future]
+            try:
+                reports[slug] = future.result()
+            except Exception as exc:
+                reports[slug] = {"live": False, "error": str(exc)}
+            if checked % 25 == 0 or checked == len(futures):
+                print(
+                    f"hibob: checked {checked}/{len(futures)} tenants; "
+                    f"{sum(bool(r.get('hasRecentJob')) for r in reports.values())} "
+                    "have recent dated jobs so far",
+                    file=sys.stderr,
+                )
+    active = [
+        slug for slug, report in reports.items()
+        if report.get("live") and report.get("hasRecentJob")
+    ]
+    inactive = len(reports) - len(active)
+    print(
+        f"hibob: {len(active)} active with recent dated jobs; "
+        f"{inactive} excluded (empty, stale, undated, or unavailable)",
+        file=sys.stderr,
+    )
+    return sorted(active, key=str.lower)
 
 
 def candidates_from_wayback(domains: list[str], since_days: int | None = None) -> dict[str, str]:
@@ -3276,6 +3394,8 @@ def discover_boards(
             bruteforce=bruteforce,
             validate_discovered=validate_discovered,
         )
+    if ats == "hibob":
+        return discover_hibob_boards()
     domains = SOURCES[ats]["domains"]
     print(f"{ats}: discovering boards", file=sys.stderr)
     try:
@@ -3857,7 +3977,7 @@ def load_boards(
             return got
     boards = _read_boards(BOARDS_CACHE)
     for ats in ats_list:
-        if SOURCES[ats].get("registry_only"):
+        if SOURCES[ats].get("registry_only") and ats != "hibob":
             retained = boards.get(ats, [])
             if retained:
                 print(
