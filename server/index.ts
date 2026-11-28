@@ -408,34 +408,119 @@ app.get("/api/jobs/matched", async (req: AuthedRequest, res) => {
   res.json({ rows: rows.rows, total, page, limit: effectiveLimit, scope, facets: { locations: [...facets.values()].sort((a, b) => a.label.localeCompare(b.label)) } });
 });
 app.get("/api/recommendations/latest", async (req: AuthedRequest, res) => {
-   const r = await pool.query(`WITH scoped_runs AS (
-        SELECT rr.run_id,rr.created_at,
-               COALESCE(dr.ats_scope,ARRAY['global']::text[]) AS ats_scope
-        FROM profile_recommendation_runs rr
-        LEFT JOIN daily_import_runs dr
-          ON dr.import_run_id=rr.daily_import_run_id
-        WHERE rr.user_id=$1
-      ), latest_scope_runs AS (
-        SELECT DISTINCT ON (ats_scope) run_id,ats_scope
-        FROM scoped_runs
-        ORDER BY ats_scope,created_at DESC,run_id DESC
+  const userId = uid(req);
+  const [sourceRuns, globalResult] = await Promise.all([
+    pool.query(
+      `SELECT DISTINCT ON (dr.ats_scope)
+              rr.run_id,dr.ats_scope,rr.created_at,rr.source_run_ids,
+              rr.missing_sources
+       FROM profile_recommendation_runs rr
+       JOIN daily_import_runs dr ON dr.import_run_id=rr.daily_import_run_id
+       JOIN users u ON u.user_id=rr.user_id
+       WHERE rr.user_id=$1 AND rr.run_kind='source'
+         AND rr.profile_source_hash=u.profile_source_hash
+         AND dr.status IN ('completed','completed_with_errors')
+         AND dr.completed_at IS NOT NULL
+       ORDER BY dr.ats_scope,dr.completed_at DESC,rr.created_at DESC,rr.run_id DESC`,
+      [userId],
+    ),
+    pool.query(
+      `SELECT rr.run_id,rr.created_at,rr.source_run_ids,rr.missing_sources
+       FROM profile_recommendation_runs rr
+       JOIN users u ON u.user_id=rr.user_id
+       WHERE rr.user_id=$1 AND rr.run_kind='global'
+         AND rr.profile_source_hash=u.profile_source_hash
+       ORDER BY rr.created_at DESC,rr.run_id DESC LIMIT 1`,
+      [userId],
+    ),
+  ]);
+  const currentSourceIds = sourceRuns.rows
+    .map((row) => Number(row.run_id))
+    .sort((a: number, b: number) => a - b);
+  const globalRun = globalResult.rows[0] || null;
+  const expectedSources = [
+    {
+      label: "non-Workday",
+      present: sourceRuns.rows.some((row) =>
+        (row.ats_scope as string[]).some((ats) => ats !== "workday"),
+      ),
+    },
+    {
+      label: "Workday",
+      present: sourceRuns.rows.some((row) =>
+        (row.ats_scope as string[]).includes("workday"),
+      ),
+    },
+  ];
+  const missingSources = expectedSources
+    .filter((source) => !source.present)
+    .map((source) => source.label);
+  const runIds = [
+    ...currentSourceIds,
+    ...(globalRun ? [Number(globalRun.run_id)] : []),
+  ];
+  const itemRows = runIds.length
+    ? await pool.query(
+        `SELECT i.item_id AS review_id,i.run_id,i.user_id,i.job_id,
+                i.batch_fit_score,i.batch_recommendation,i.batch_strengths,
+                i.batch_concerns,i.batch_rationale,i.final_fit_score,
+                i.final_rank,i.final_recommendation,i.final_strengths,
+                i.final_concerns,i.final_rationale,i.reviewed_at,
+                j.title,j.company,j.job_url,j.ats,j.external_id,j.location_raw,
+                j.workplace_type,j.published_at,j.published_at_source,
+                j.description_text
+         FROM profile_recommendation_items i
+         JOIN jobs j USING(job_id)
+         JOIN job_boards b ON b.board_id=j.board_id AND b.active IS TRUE
+         WHERE i.user_id=$1 AND i.run_id=ANY($2::bigint[])
+           AND i.is_recommended IS TRUE
+           AND i.final_fit_score >= $3
+         ORDER BY i.run_id,i.final_rank NULLS LAST`,
+        [userId, runIds, pinnedRecommendationFloor],
       )
-      SELECT i.item_id AS review_id,i.run_id,i.user_id,i.job_id,
-       i.batch_fit_score,i.batch_recommendation,i.batch_strengths,i.batch_concerns,
-       i.batch_rationale,i.final_fit_score,i.final_rank,i.final_recommendation,
-       i.final_strengths,i.final_concerns,i.final_rationale,i.reviewed_at,
-        latest_scope_runs.ats_scope AS recommendation_scope,
-       j.title,j.company,j.job_url,j.ats,j.external_id,j.location_raw,
-       j.workplace_type,j.published_at,j.published_at_source,j.description_text
-       FROM profile_recommendation_items i
-       JOIN jobs j USING(job_id)
-       JOIN job_boards b ON b.board_id=j.board_id AND b.active IS TRUE
-        JOIN latest_scope_runs ON latest_scope_runs.run_id=i.run_id
-       WHERE i.user_id=$1 AND i.is_recommended IS TRUE
-         AND i.final_fit_score >= $2
-        ORDER BY latest_scope_runs.ats_scope,i.final_rank NULLS LAST`,
-      [uid(req), pinnedRecommendationFloor]);
-  res.json(r.rows);
+    : { rows: [] };
+  const itemsByRun = new Map<number, typeof itemRows.rows>();
+  for (const item of itemRows.rows) {
+    const runId = Number(item.run_id);
+    const items = itemsByRun.get(runId) || [];
+    items.push(item);
+    itemsByRun.set(runId, items);
+  }
+  const sources = sourceRuns.rows.map((row) => {
+    const atsScope = row.ats_scope as string[];
+    const hasWorkday = atsScope.includes("workday");
+    const hasOther = atsScope.some((ats) => ats !== "workday");
+    return {
+      run_id: Number(row.run_id),
+      created_at: row.created_at,
+      ats_scope: atsScope,
+      label: hasWorkday && hasOther
+        ? "All ATS"
+        : hasWorkday
+          ? "Workday"
+          : "Non-Workday",
+      items: itemsByRun.get(Number(row.run_id)) || [],
+    };
+  });
+  const globalSourceIds = (globalRun?.source_run_ids || [])
+    .map(Number)
+    .sort((a: number, b: number) => a - b);
+  res.json({
+    global: globalRun
+      ? {
+          run_id: Number(globalRun.run_id),
+          created_at: globalRun.created_at,
+          source_run_ids: globalSourceIds,
+          missing_sources: globalRun.missing_sources || [],
+          current:
+            currentSourceIds.length === globalSourceIds.length &&
+            currentSourceIds.every((id, index) => id === globalSourceIds[index]),
+          items: itemsByRun.get(Number(globalRun.run_id)) || [],
+        }
+      : null,
+    sources,
+    missing_sources: missingSources,
+  });
 });
 app.patch("/api/jobs/:jobId/status", async (req: AuthedRequest, res) => {
   const status = req.body?.status; if (!["new","viewed","saved","applied","rejected"].includes(status)) return res.status(400).json({ error: "Invalid status" });

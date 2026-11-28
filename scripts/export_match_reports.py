@@ -97,8 +97,12 @@ def _report_paths(ats: str | None = None) -> tuple[Path, Path]:
     )
 
 
-def _recommendation_report_paths(ats: str | None = None) -> tuple[Path, Path]:
-    suffix = f"_{ats}" if ats else ""
+def _recommendation_report_paths(
+    ats: str | None = None,
+    *,
+    global_shortlist: bool = False,
+) -> tuple[Path, Path]:
+    suffix = "_global" if global_shortlist else (f"_{ats}" if ats else "")
     return (
         REPORTS_DIR / f"konstantin_recommendations{suffix}.csv",
         REPORTS_DIR / f"konstantin_recommendations{suffix}.json",
@@ -218,6 +222,7 @@ def _export_recommendations(
     *,
     ats: str | None = None,
     top_n: int = 10,
+    global_shortlist: bool = False,
 ) -> int:
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
@@ -256,26 +261,54 @@ def _export_recommendations(
              ON dr.import_run_id = rr.daily_import_run_id
            JOIN users AS u ON u.user_id = rr.user_id
            WHERE u.email = %s
+             AND rr.run_kind = 'source'
              AND rr.published_after IS NOT DISTINCT FROM %s
+             AND (
+                 rr.daily_import_run_id IS NULL
+                 OR dr.status IN ('completed', 'completed_with_errors')
+             )
              {latest_run_filter}
            {latest_run_order}"""
     )
-    if ats is None:
+    if global_shortlist:
+        if ats is not None:
+            raise ValueError("global shortlist exports cannot be filtered by ATS")
+        query_params = [DEFAULT_EMAIL, top_n]
         latest_run_select = (
+            """SELECT rr.run_id, rr.candidate_floor
+               FROM profile_recommendation_runs AS rr
+               JOIN users AS u ON u.user_id = rr.user_id
+               WHERE u.email = %s
+                 AND rr.run_kind = 'global'
+                 AND rr.profile_source_hash = u.profile_source_hash
+               ORDER BY rr.created_at DESC, rr.run_id DESC
+               LIMIT 1"""
+        )
+        latest_run_order = ""
+        latest_run_filter = ""
+    if ats is None:
+        if not global_shortlist:
+            latest_run_select = (
             """SELECT DISTINCT ON (scope) rr.run_id, rr.candidate_floor
                FROM (
                    SELECT rr.run_id, rr.candidate_floor, rr.created_at,
                           COALESCE(dr.ats_scope, ARRAY['global']::text[]) AS scope,
-                          rr.user_id, rr.daily_import_run_id, rr.published_after
+                          rr.user_id, rr.daily_import_run_id, rr.published_after,
+                          rr.run_kind, dr.status AS daily_status
                    FROM profile_recommendation_runs AS rr
                    LEFT JOIN daily_import_runs AS dr
                      ON dr.import_run_id = rr.daily_import_run_id
                ) AS rr
                JOIN users AS u ON u.user_id = rr.user_id
                WHERE u.email = %s
+                 AND rr.run_kind = 'source'
                  AND rr.published_after IS NOT DISTINCT FROM %s
+                 AND (
+                     rr.daily_import_run_id IS NULL
+                     OR rr.daily_status IN ('completed', 'completed_with_errors')
+                 )
                {latest_run_order}"""
-        )
+            )
     query = """
         WITH latest_run AS (
             {latest_run_select}
@@ -337,7 +370,9 @@ def _export_recommendations(
         record = dict(zip(RECOMMENDATION_FIELDS, row))
         records.append({key: _json_value(value) for key, value in record.items()})
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path, json_path = _recommendation_report_paths(ats)
+    csv_path, json_path = _recommendation_report_paths(
+        ats, global_shortlist=global_shortlist
+    )
     csv_records = []
     for record in records:
         csv_record = dict(record)
@@ -357,7 +392,8 @@ def _export_recommendations(
         json.dumps(records, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"Exported {len(records)} recommendations for {DEFAULT_EMAIL}")
+    label = "global shortlist" if global_shortlist else "recommendations"
+    print(f"Exported {len(records)} {label} for {DEFAULT_EMAIL}")
     print(f"CSV:  {csv_path.relative_to(ROOT)}")
     print(f"JSON: {json_path.relative_to(ROOT)}")
     return len(records)

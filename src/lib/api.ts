@@ -29,13 +29,28 @@ export interface Recommendation {
   batch_strengths?: string[]|null; batch_concerns?: string[]|null; batch_rationale?: string|null;
   [key:string]: unknown;
 }
+export interface RecommendationSet {
+  run_id:number;
+  created_at:string;
+  items:Recommendation[];
+  ats_scope?:string[];
+  label?:string;
+  source_run_ids?:number[];
+  missing_sources?:string[];
+  current?:boolean;
+}
+export interface RecommendationFeed {
+  global:RecommendationSet|null;
+  sources:RecommendationSet[];
+  missing_sources:string[];
+}
 async function request<T>(url:string, init?:RequestInit):Promise<T> { const r=await fetch(url, { credentials:"same-origin", ...init }); if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || r.statusText); return r.json(); }
 export const getMe = () => request<Me>("/api/me");
 export const getProfileSummary = () => request<Record<string,unknown>>("/api/profile/summary");
 export const updateProfile = (profile:Partial<Profile>) => request<Profile>("/api/profile",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(profile)});
 export const getBoardOptions = () => request<unknown[]>("/api/boards/options");
 export const getMatchedJobs = (query:Record<string,string|number>={}) => request<{rows:MatchedJob[];total:number;page:number;limit:number;scope:"matched"|"all";facets:{locations:LocationFacet[]}}>(`/api/jobs/matched?${new URLSearchParams(Object.entries(query).map(([k,v])=>[k,String(v)]))}`);
-export const getLatestRecommendations = () => request<Recommendation[]>("/api/recommendations/latest");
+export const getLatestRecommendations = () => request<RecommendationFeed>("/api/recommendations/latest");
 export const updateJobStatus = (jobId:number,status:JobStatus) => request<{status:JobStatus}>(`/api/jobs/${jobId}/status`, { method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({status}) });
 export const markJobViewed = (jobId:number) => request<{viewed:boolean;viewedAt:string;status:JobStatus}>(`/api/jobs/${jobId}/viewed`, { method:"POST" });
 export const launchSearch = (body:{cutoff:string;scope:"all"|"ats"|"boards";ats?:string;boardIds?:number[]}) => request<{runId:number}>("/api/search-runs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});

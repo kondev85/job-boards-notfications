@@ -10,6 +10,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     psql "$DATABASE_URL" --set ON_ERROR_STOP=1 --file migrations/003_recommendation_history.sql
     psql "$DATABASE_URL" --set ON_ERROR_STOP=1 --file migrations/004_backfill_recommendation_history.sql
     psql "$DATABASE_URL" --set ON_ERROR_STOP=1 --file migrations/005_hibob_ats.sql
+    psql "$DATABASE_URL" --set ON_ERROR_STOP=1 --file migrations/006_global_recommendation_shortlist.sql
   else
     echo "DATABASE_URL is set but psql is unavailable; skipped development schema setup" >&2
   fi

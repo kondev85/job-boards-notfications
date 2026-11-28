@@ -2691,6 +2691,103 @@ def test_daily_recommendation_run_is_idempotent_on_resume():
             ).fetchone()[0] == 1
 
 
+def test_global_shortlist_merges_only_completed_scope_runs_and_preserves_sources():
+    with _temporary_postgres() as dsn:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(persistence.SCHEMA_SQL)
+            user_id = _recommendation_fixture(
+                conn,
+                [
+                    ("scope-a", "Program Manager", "AlphaCo", 92),
+                    ("scope-b", "Product Manager", "BetaCo", 88),
+                ],
+            )
+
+            def make_source_run(scope, status="completed"):
+                daily_run_id = conn.execute(
+                    """INSERT INTO daily_import_runs
+                       (ats_scope,published_after,board_count,status,completed_at)
+                       VALUES (%s,%s,0,%s,CASE WHEN %s='running' THEN NULL ELSE now() END)
+                       RETURNING import_run_id""",
+                    (scope, datetime.now(timezone.utc) - timedelta(days=2), status, status),
+                ).fetchone()[0]
+                return daily_run_id
+
+            with patch.object(
+                persistence,
+                "_review_batch_with_split",
+                lambda profile, payloads: [_fake_review(payload, 82) for payload in payloads],
+            ), patch.object(
+                persistence.gemini_service,
+                "compare_job_shortlist",
+                lambda profile, payloads: [
+                    _fake_review(payload, 90 if payload["title"] == "Program Manager" else 80)
+                    for payload in payloads
+                ],
+            ):
+                non_workday_run = make_source_run(["ashby"])
+                non_workday = persistence.run_recommendations(
+                    conn,
+                    user_id=user_id,
+                    daily_import_run_id=non_workday_run,
+                    top_n=2,
+                    shortlist_size=2,
+                )
+                conn.execute(
+                    """UPDATE daily_import_runs SET status='completed',
+                       completed_at=now() WHERE import_run_id=%s""",
+                    (non_workday_run,),
+                )
+                workday_run = make_source_run(["workday"], status="running")
+                workday = persistence.run_recommendations(
+                    conn,
+                    user_id=user_id,
+                    daily_import_run_id=workday_run,
+                    top_n=2,
+                    shortlist_size=2,
+                )
+                partial = persistence.combine_latest_scope_recommendations(
+                    conn, user_id=user_id, top_n=2
+                )
+                assert partial["shortlists"][0]["missing_sources"] == ["Workday"]
+                conn.execute(
+                    """UPDATE daily_import_runs SET status='completed_with_errors',
+                       completed_at=now() WHERE import_run_id=%s""",
+                    (workday_run,),
+                )
+                merged = persistence.combine_latest_scope_recommendations(
+                    conn, user_id=user_id, top_n=2
+                )
+                repeated = persistence.combine_latest_scope_recommendations(
+                    conn, user_id=user_id, top_n=2
+                )
+
+            global_result = merged["shortlists"][0]
+            assert global_result["missing_sources"] == []
+            assert global_result["source_run_ids"] == sorted(
+                [non_workday["run_id"], workday["run_id"]]
+            )
+            assert global_result["recommendations"] == 2
+            assert repeated["shortlists"][0]["run_id"] == global_result["run_id"]
+            assert repeated["shortlists"][0]["created"] is False
+            assert conn.execute(
+                """SELECT run_kind, count(*) FROM profile_recommendation_runs
+                   WHERE user_id=%s GROUP BY run_kind ORDER BY run_kind""",
+                (user_id,),
+            ).fetchall() == [("global", 2), ("source", 2)]
+            assert conn.execute(
+                """SELECT j.external_id, i.final_rank
+                   FROM profile_recommendation_items i JOIN jobs j USING(job_id)
+                   WHERE i.run_id=%s ORDER BY i.final_rank""",
+                (global_result["run_id"],),
+            ).fetchall() == [("scope-a", 1), ("scope-b", 2)]
+            assert conn.execute(
+                """SELECT count(*) FROM profile_recommendation_items
+                   WHERE run_id IN (%s,%s) AND is_recommended IS TRUE""",
+                (non_workday["run_id"], workday["run_id"]),
+            ).fetchone()[0] == 4
+
+
 def test_workplace_change_rejects_existing_match():
     with _temporary_postgres() as dsn:
         with psycopg.connect(dsn) as conn:

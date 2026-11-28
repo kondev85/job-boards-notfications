@@ -484,6 +484,10 @@ ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS profile_recommendation_runs (
     run_id              BIGSERIAL PRIMARY KEY,
     user_id             BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    run_kind            TEXT NOT NULL DEFAULT 'source'
+                        CHECK (run_kind IN ('source', 'global')),
+    source_run_ids      BIGINT[] NOT NULL DEFAULT '{}',
+    missing_sources     TEXT[] NOT NULL DEFAULT '{}',
     daily_import_run_id BIGINT REFERENCES daily_import_runs(import_run_id)
                         ON DELETE SET NULL,
     profile_source_hash TEXT NOT NULL,
@@ -499,6 +503,20 @@ CREATE TABLE IF NOT EXISTS profile_recommendation_runs (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE profile_recommendation_runs
+    ADD COLUMN IF NOT EXISTS run_kind TEXT NOT NULL DEFAULT 'source';
+ALTER TABLE profile_recommendation_runs
+    ADD COLUMN IF NOT EXISTS source_run_ids BIGINT[] NOT NULL DEFAULT '{}';
+ALTER TABLE profile_recommendation_runs
+    ADD COLUMN IF NOT EXISTS missing_sources TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE profile_recommendation_runs
+    DROP CONSTRAINT IF EXISTS profile_recommendation_runs_run_kind_check;
+ALTER TABLE profile_recommendation_runs
+    ADD CONSTRAINT profile_recommendation_runs_run_kind_check
+    CHECK (run_kind IN ('source', 'global'));
+CREATE UNIQUE INDEX IF NOT EXISTS profile_recommendation_global_hash_idx
+    ON profile_recommendation_runs (user_id, shortlist_hash)
+    WHERE run_kind = 'global';
 CREATE INDEX IF NOT EXISTS profile_recommendation_runs_user_idx
     ON profile_recommendation_runs (user_id, created_at DESC);
 ALTER TABLE profile_recommendation_runs
@@ -4830,6 +4848,240 @@ def run_recommendations(
     }
 
 
+def combine_latest_scope_recommendations(
+    conn: psycopg.Connection,
+    *,
+    user_id: int | None = None,
+    top_n: int = RECOMMENDATION_TOP_N,
+) -> dict[str, Any]:
+    """Persist a separately ranked shortlist from completed ATS-scope runs."""
+    if top_n < 1:
+        raise ValueError("top_n must be positive")
+    user_filter = " AND u.user_id = %s" if user_id is not None else ""
+    users = conn.execute(
+        f"""SELECT u.user_id, u.profile_source_hash
+            FROM users AS u
+            WHERE u.active IS TRUE AND u.profile_source_hash IS NOT NULL
+              {user_filter}
+            ORDER BY u.user_id""",
+        (user_id,) if user_id is not None else (),
+    ).fetchall()
+    conn.commit()
+    combined: list[dict[str, Any]] = []
+    for active_user_id, profile_source_hash in users:
+        source_runs = conn.execute(
+            """
+            SELECT DISTINCT ON (dr.ats_scope)
+                   rr.run_id, dr.ats_scope, rr.top_n
+            FROM profile_recommendation_runs AS rr
+            JOIN daily_import_runs AS dr
+              ON dr.import_run_id = rr.daily_import_run_id
+            JOIN users AS u ON u.user_id = rr.user_id
+            WHERE rr.user_id = %s
+              AND rr.run_kind = 'source'
+              AND rr.profile_source_hash = %s
+              AND dr.status IN ('completed', 'completed_with_errors')
+              AND dr.completed_at IS NOT NULL
+            ORDER BY dr.ats_scope, dr.completed_at DESC,
+                     rr.created_at DESC, rr.run_id DESC
+            """,
+            (active_user_id, profile_source_hash),
+        ).fetchall()
+        conn.commit()
+        if not source_runs:
+            continue
+
+        source_run_ids = sorted(int(row[0]) for row in source_runs)
+        source_scopes = [list(row[1] or []) for row in source_runs]
+        has_workday = any("workday" in scope for scope in source_scopes)
+        has_non_workday = any(
+            ats != "workday" for scope in source_scopes for ats in scope
+        )
+        missing_sources = [
+            label
+            for label, present in (
+                ("non-Workday", has_non_workday),
+                ("Workday", has_workday),
+            )
+            if not present
+        ]
+        shortlist_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "profile_source_hash": profile_source_hash,
+                    "source_run_ids": source_run_ids,
+                    "missing_sources": missing_sources,
+                    "top_n": top_n,
+                    "version": "global-shortlist-v1",
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        existing = conn.execute(
+            """
+            SELECT run_id, candidate_count
+            FROM profile_recommendation_runs
+            WHERE user_id = %s AND run_kind = 'global'
+              AND source_run_ids = %s::bigint[]
+              AND missing_sources = %s::text[]
+              AND shortlist_hash = %s
+            ORDER BY created_at DESC, run_id DESC
+            LIMIT 1
+            """,
+            (active_user_id, source_run_ids, missing_sources, shortlist_hash),
+        ).fetchone()
+        if existing:
+            combined.append(
+                {
+                    "user_id": active_user_id,
+                    "run_id": existing[0],
+                    "source_run_ids": source_run_ids,
+                    "missing_sources": missing_sources,
+                    "recommendations": int(
+                        conn.execute(
+                            """SELECT count(*) FROM profile_recommendation_items
+                               WHERE run_id = %s AND is_recommended IS TRUE""",
+                            (existing[0],),
+                        ).fetchone()[0]
+                    ),
+                    "created": False,
+                }
+            )
+            conn.commit()
+            continue
+
+        candidate_rows = conn.execute(
+            """
+            SELECT i.job_id, i.job_source_hash, i.prompt_version, i.gemini_model,
+                   i.batch_fit_score, i.batch_recommendation, i.batch_strengths,
+                   i.batch_concerns, i.batch_rationale, i.final_fit_score,
+                   i.final_recommendation, i.final_strengths, i.final_concerns,
+                   i.final_rationale, i.reviewed_at, jm.score, j.published_at,
+                   rr.run_id
+            FROM profile_recommendation_items AS i
+            JOIN profile_recommendation_runs AS rr ON rr.run_id = i.run_id
+            JOIN job_matches AS jm
+              ON jm.user_id = i.user_id AND jm.job_id = i.job_id
+            JOIN jobs AS j ON j.job_id = i.job_id
+            WHERE i.user_id = %s
+              AND i.run_id = ANY(%s)
+              AND i.is_recommended IS TRUE
+            ORDER BY i.final_fit_score DESC NULLS LAST,
+                     i.batch_fit_score DESC NULLS LAST,
+                     jm.score DESC NULLS LAST,
+                     j.published_at DESC NULLS LAST,
+                     i.job_id, rr.run_id
+            """,
+            (active_user_id, source_run_ids),
+        ).fetchall()
+        conn.commit()
+
+        # A job may occur in more than one source snapshot. The ordering above
+        # makes the strongest version win without changing either source set.
+        unique_candidates: list[tuple[Any, ...]] = []
+        seen_jobs: set[int] = set()
+        for row in candidate_rows:
+            job_id = int(row[0])
+            if job_id in seen_jobs:
+                continue
+            seen_jobs.add(job_id)
+            unique_candidates.append(row)
+        selected = unique_candidates[:top_n]
+        with conn.transaction():
+            global_run_id = conn.execute(
+                """
+                INSERT INTO profile_recommendation_runs (
+                    user_id, run_kind, source_run_ids, missing_sources,
+                    profile_source_hash, candidate_floor, top_n, candidate_count,
+                    shortlist_hash, model_name, model_version
+                ) VALUES (%s, 'global', %s, %s, %s, 0, %s, %s, %s,
+                          'source-run-merge', 'global-shortlist-v1')
+                ON CONFLICT (user_id, shortlist_hash)
+                    WHERE run_kind = 'global'
+                DO NOTHING
+                RETURNING run_id
+                """,
+                (
+                    active_user_id,
+                    source_run_ids,
+                    missing_sources,
+                    profile_source_hash,
+                    top_n,
+                    len(unique_candidates),
+                    shortlist_hash,
+                ),
+            ).fetchone()
+            inserted = global_run_id is not None
+            if inserted:
+                global_run_id = global_run_id[0]
+            else:
+                global_run_id = conn.execute(
+                    """SELECT run_id FROM profile_recommendation_runs
+                       WHERE user_id=%s AND run_kind='global'
+                         AND shortlist_hash=%s""",
+                    (active_user_id, shortlist_hash),
+                ).fetchone()[0]
+            for rank, row in enumerate(selected if inserted else [], 1):
+                (
+                    job_id, job_source_hash, prompt_version, model_name,
+                    batch_fit_score, batch_recommendation, batch_strengths,
+                    batch_concerns, batch_rationale, final_fit_score,
+                    final_recommendation, final_strengths, final_concerns,
+                    final_rationale, reviewed_at, _match_score, _published_at,
+                    _source_run_id,
+                ) = row
+                conn.execute(
+                    """
+                    INSERT INTO profile_recommendation_items (
+                        run_id, user_id, job_id, job_source_hash,
+                        prompt_version, gemini_model, batch_fit_score,
+                        batch_recommendation, batch_strengths, batch_concerns,
+                        batch_rationale, final_fit_score, final_rank,
+                        final_recommendation, final_strengths, final_concerns,
+                        final_rationale, is_recommended, reviewed_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                              %s, %s, %s, %s, %s, %s, %s, TRUE, %s)
+                    """,
+                    (
+                        global_run_id,
+                        active_user_id,
+                        job_id,
+                        job_source_hash,
+                        prompt_version,
+                        model_name,
+                        batch_fit_score,
+                        batch_recommendation,
+                        Jsonb(batch_strengths or []),
+                        Jsonb(batch_concerns or []),
+                        batch_rationale,
+                        final_fit_score,
+                        rank,
+                        final_recommendation,
+                        Jsonb(final_strengths or []),
+                        Jsonb(final_concerns or []),
+                        final_rationale,
+                        reviewed_at,
+                    ),
+                )
+        combined.append(
+            {
+                "user_id": active_user_id,
+                "run_id": global_run_id,
+                "source_run_ids": source_run_ids,
+                "missing_sources": missing_sources,
+                "recommendations": len(selected) if inserted else int(
+                    conn.execute(
+                        """SELECT count(*) FROM profile_recommendation_items
+                           WHERE run_id=%s AND is_recommended IS TRUE""",
+                        (global_run_id,),
+                    ).fetchone()[0]
+                ),
+                "created": inserted,
+            }
+        )
+    return {"shortlists": combined}
+
+
 def _run(args: argparse.Namespace) -> int:
     match_requested = getattr(args, "match", False)
     recommend_requested = getattr(args, "recommend", False)
@@ -5446,6 +5698,33 @@ def _run(args: argparse.Namespace) -> int:
                 failed_boards=daily_failed_boards,
                 downstream_failed=False,
             )
+            try:
+                with psycopg.connect(dsn) as shortlist_conn:
+                    global_stats = combine_latest_scope_recommendations(
+                        shortlist_conn
+                    )
+                for shortlist in global_stats["shortlists"]:
+                    missing = (
+                        ", ".join(shortlist["missing_sources"])
+                        if shortlist["missing_sources"]
+                        else "none"
+                    )
+                    print(
+                        "Global shortlist phase: "
+                        f"{shortlist['recommendations']} recommendations from "
+                        f"{len(shortlist['source_run_ids'])} completed source run(s); "
+                        f"missing sources: {missing}"
+                    )
+                if recommendation_export_requested and global_stats["shortlists"]:
+                    from scripts.export_match_reports import _export_recommendations
+
+                    _export_recommendations(global_shortlist=True)
+            except Exception as exc:
+                print(
+                    "Global shortlist phase failed without affecting the completed "
+                    f"source run: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
             with psycopg.connect(dsn) as maintenance_conn:
                 with maintenance_conn.transaction():
                     deactivated = _deactivate_repeated_notfound_boards(
