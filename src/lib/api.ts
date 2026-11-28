@@ -18,6 +18,7 @@ export interface Profile {
 export interface Recommendation {
   review_id?: number; job_id?: number;
   title?: string|null; company?: string|null; job_url?: string|null; ats?: string|null;
+  recommendation_scope?: string[]|null;
   external_id?: string|null; location_raw?: string|null; workplace_type?: string|null;
   published_at?: string|null; published_at_source?: "provider"|"deadline_minus_30"|"first_seen"|string|null; description_text?: string|null;
   final_fit_score?: number|null; final_recommendation?: string|null;

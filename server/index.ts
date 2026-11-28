@@ -408,20 +408,33 @@ app.get("/api/jobs/matched", async (req: AuthedRequest, res) => {
   res.json({ rows: rows.rows, total, page, limit: effectiveLimit, scope, facets: { locations: [...facets.values()].sort((a, b) => a.label.localeCompare(b.label)) } });
 });
 app.get("/api/recommendations/latest", async (req: AuthedRequest, res) => {
-  const r = await pool.query(`SELECT i.item_id AS review_id,i.run_id,i.user_id,i.job_id,
+   const r = await pool.query(`WITH scoped_runs AS (
+        SELECT rr.run_id,rr.created_at,
+               COALESCE(dr.ats_scope,ARRAY['global']::text[]) AS ats_scope
+        FROM profile_recommendation_runs rr
+        LEFT JOIN daily_import_runs dr
+          ON dr.import_run_id=rr.daily_import_run_id
+        WHERE rr.user_id=$1
+      ), latest_scope_runs AS (
+        SELECT DISTINCT ON (ats_scope) run_id,ats_scope
+        FROM scoped_runs
+        ORDER BY ats_scope,created_at DESC,run_id DESC
+      )
+      SELECT i.item_id AS review_id,i.run_id,i.user_id,i.job_id,
        i.batch_fit_score,i.batch_recommendation,i.batch_strengths,i.batch_concerns,
        i.batch_rationale,i.final_fit_score,i.final_rank,i.final_recommendation,
        i.final_strengths,i.final_concerns,i.final_rationale,i.reviewed_at,
+        latest_scope_runs.ats_scope AS recommendation_scope,
        j.title,j.company,j.job_url,j.ats,j.external_id,j.location_raw,
        j.workplace_type,j.published_at,j.published_at_source,j.description_text
        FROM profile_recommendation_items i
        JOIN jobs j USING(job_id)
        JOIN job_boards b ON b.board_id=j.board_id AND b.active IS TRUE
+        JOIN latest_scope_runs ON latest_scope_runs.run_id=i.run_id
        WHERE i.user_id=$1 AND i.is_recommended IS TRUE
          AND i.final_fit_score >= $2
-         AND i.run_id=(SELECT run_id FROM profile_recommendation_runs
-                       WHERE user_id=$1 ORDER BY created_at DESC LIMIT 1)
-       ORDER BY i.final_rank NULLS LAST`, [uid(req), pinnedRecommendationFloor]);
+        ORDER BY latest_scope_runs.ats_scope,i.final_rank NULLS LAST`,
+      [uid(req), pinnedRecommendationFloor]);
   res.json(r.rows);
 });
 app.patch("/api/jobs/:jobId/status", async (req: AuthedRequest, res) => {

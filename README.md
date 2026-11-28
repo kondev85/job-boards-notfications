@@ -81,6 +81,20 @@ uv run postgres_persistence.py --daily --published-after 2026-08-26
 uv run postgres_persistence.py --daily --ats workday --published-after 2026-08-26
 ```
 
+The default `--daily` scope excludes Workday. To run the faster providers and
+Workday independently, use two terminals with the same cutoff:
+
+```bash
+uv run postgres_persistence.py --daily --published-after 2026-08-26
+uv run postgres_persistence.py --daily --ats workday --published-after 2026-08-26
+```
+
+Each scope resumes independently and runs its own enrichment, matching, scoring,
+recommendations, and reports as soon as that scope finishes. Disjoint daily ATS
+scopes may run concurrently; overlapping scopes are rejected. The dashboard keeps
+the latest recommendation set for each ATS scope visible. A later global ranking
+across those sets can be run as a separate phase and does not block either import.
+
 `--resume` may be added to make the intent explicit, but is not required. A changed cutoff
 or changed ATS selection starts a new run. Once a run completes, repeating the same command
 also starts a fresh run. If failed boards are strictly below 1% of the run snapshot, matching,

@@ -226,16 +226,59 @@ def _export_recommendations(
     query_params: list[object] = [DEFAULT_EMAIL, published_after]
     if ats is not None:
         query_params.append(ats)
+        query_params.append(ats)
+        query_params.append(ats)
     query_params.append(top_n)
+    latest_run_filter = (
+        """AND (
+                 dr.ats_scope @> ARRAY[%s]::text[]
+                 OR (
+                     dr.import_run_id IS NULL
+                     AND EXISTS (
+                         SELECT 1
+                         FROM profile_recommendation_items AS scope_items
+                         JOIN jobs AS scope_jobs USING (job_id)
+                         WHERE scope_items.run_id = rr.run_id
+                           AND scope_jobs.ats = %s
+                     )
+                 )
+             )""" if ats is not None else ""
+    )
+    latest_run_order = (
+        "ORDER BY rr.created_at DESC, rr.run_id DESC LIMIT 1"
+        if ats is not None
+        else """ORDER BY scope, rr.created_at DESC, rr.run_id DESC"""
+    )
+    latest_run_select = (
+        """SELECT rr.run_id, rr.candidate_floor
+           FROM profile_recommendation_runs AS rr
+           LEFT JOIN daily_import_runs AS dr
+             ON dr.import_run_id = rr.daily_import_run_id
+           JOIN users AS u ON u.user_id = rr.user_id
+           WHERE u.email = %s
+             AND rr.published_after IS NOT DISTINCT FROM %s
+             {latest_run_filter}
+           {latest_run_order}"""
+    )
+    if ats is None:
+        latest_run_select = (
+            """SELECT DISTINCT ON (scope) rr.run_id, rr.candidate_floor
+               FROM (
+                   SELECT rr.run_id, rr.candidate_floor, rr.created_at,
+                          COALESCE(dr.ats_scope, ARRAY['global']::text[]) AS scope,
+                          rr.user_id, rr.daily_import_run_id, rr.published_after
+                   FROM profile_recommendation_runs AS rr
+                   LEFT JOIN daily_import_runs AS dr
+                     ON dr.import_run_id = rr.daily_import_run_id
+               ) AS rr
+               JOIN users AS u ON u.user_id = rr.user_id
+               WHERE u.email = %s
+                 AND rr.published_after IS NOT DISTINCT FROM %s
+               {latest_run_order}"""
+        )
     query = """
         WITH latest_run AS (
-            SELECT run_id, candidate_floor
-            FROM profile_recommendation_runs AS rr
-            JOIN users AS u ON u.user_id = rr.user_id
-            WHERE u.email = %s
-              AND rr.published_after IS NOT DISTINCT FROM %s
-            ORDER BY rr.created_at DESC
-            LIMIT 1
+            {latest_run_select}
         )
         SELECT
             i.final_rank,
@@ -277,7 +320,12 @@ def _export_recommendations(
           {ats_clause}
         ORDER BY i.final_rank
         LIMIT %s
-    """.format(ats_clause=ats_clause)
+    """.format(
+        ats_clause=ats_clause,
+        latest_run_filter=latest_run_filter,
+        latest_run_order=latest_run_order,
+        latest_run_select=latest_run_select,
+    )
     with psycopg.connect(dsn) as conn:
         rows = conn.execute(
             query,

@@ -1965,9 +1965,22 @@ def _run_daily_boards_parallel(
 
 
 def _ats_list(value: str) -> list[str]:
-    ats_list = list(ATS_NAMES) if value == "all" else [
-        item.strip() for item in value.split(",") if item.strip()
-    ]
+    parts = [item.strip() for item in value.split(",") if item.strip()]
+    exclusions = [item[1:] for item in parts if item.startswith("-")]
+    inclusions = [item for item in parts if not item.startswith("-")]
+    if "all" in inclusions:
+        ats_list = [item for item in ATS_NAMES if item not in exclusions]
+        invalid_exclusions = [item for item in exclusions if item not in ATS_NAMES]
+        if invalid_exclusions:
+            raise SystemExit(
+                f"unknown --ats {', '.join(invalid_exclusions)}; choose from {', '.join(ATS_NAMES)}"
+            )
+        if len(inclusions) != 1:
+            raise SystemExit("--ats all can only be combined with exclusions, e.g. all,-workday")
+    elif exclusions:
+        raise SystemExit("--ats exclusions require 'all', e.g. all,-workday")
+    else:
+        ats_list = inclusions
     unknown = [item for item in ats_list if item not in ATS_NAMES]
     if unknown:
         raise SystemExit(
@@ -4398,6 +4411,7 @@ def run_recommendations(
             "pinned_final_floor": pinned_final_floor,
             "top_n": top_n,
             "daily_import_run_id": daily_import_run_id,
+            "ats": list(ats) if ats else None,
             "shortlist": [],
         }, sort_keys=True).encode("utf-8")).hexdigest()
         existing_empty = None if force else conn.execute(
@@ -5471,23 +5485,26 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
-    """Serialize daily runs, while leaving explicitly scoped imports independent."""
+    """Serialize overlapping daily ATS scopes while allowing disjoint scopes."""
     if not getattr(args, "daily", False):
         return _run(args)
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
         raise SystemExit("DATABASE_URL is not set; use the Replit-managed database")
-    # A global lock is intentional: an all-ATS run overlaps every ATS-specific
-    # scope, so scope-specific locks would still allow the same boards to run twice.
     with psycopg.connect(dsn, autocommit=True) as lock_conn:
-        acquired = lock_conn.execute(
-            "SELECT pg_try_advisory_lock(hashtext('daily-import'))"
-        ).fetchone()[0]
-        if not acquired:
-            raise SystemExit(
-                "another daily import is already running; wait for it to finish "
-                "or stop it before starting a new one"
-            )
+        selected_ats = sorted(_ats_list(args.ats))
+        acquired: list[str] = []
+        for ats in selected_ats:
+            locked = lock_conn.execute(
+                "SELECT pg_try_advisory_lock(hashtext(%s))",
+                (f"daily-import:{ats}",),
+            ).fetchone()[0]
+            if not locked:
+                raise SystemExit(
+                    f"a daily import is already running for {ats}; wait for it "
+                    "to finish or stop it before starting another overlapping run"
+                )
+            acquired.append(ats)
         return _run(args)
 
 
@@ -5561,10 +5578,10 @@ def main() -> None:
         "--daily",
         action="store_true",
             help=(
-            "scan cached Ashby, Greenhouse, Lever, SmartRecruiters, and Workday boards, "
+            "scan cached boards excluding Workday by default; "
             "match immediately, "
-            "and export ATS-specific reports; combine with --ats to select one "
-            "or more ATSes; defaults to the last 7 days"
+            "and export ATS-specific reports; use --ats workday for Workday "
+            "or --ats all to include every ATS; defaults to the last 7 days"
         ),
     )
     parser.add_argument(
@@ -5607,7 +5624,6 @@ def main() -> None:
     )
     args = parser.parse_args()
     if args.daily:
-        daily_all_ats = args.ats is None
         if args.board or args.boards_from or args.limit is not None:
             parser.error(
                 "--daily cannot be combined with --board, --boards-from, or --limit"
@@ -5618,9 +5634,9 @@ def main() -> None:
                 "omit --greenhouse-content"
             )
         if args.ats is None:
-            args.ats = ",".join(ATS_NAMES)
-        _ats_list(args.ats)
-        args.daily_all_ats = daily_all_ats
+            args.ats = "all,-workday"
+        daily_ats = _ats_list(args.ats)
+        args.daily_all_ats = set(daily_ats) == set(ATS_NAMES)
         args.match = True
         args.recommend = True
         args.export_report = True

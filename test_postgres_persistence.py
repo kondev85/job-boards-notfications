@@ -433,18 +433,37 @@ def test_daily_failed_board_does_not_block_job_level_downstream():
 
 def test_daily_run_refuses_a_concurrent_daily_process():
     with _temporary_postgres() as dsn:
-        args = argparse.Namespace(daily=True)
+        args = argparse.Namespace(daily=True, ats="workday")
         with psycopg.connect(dsn, autocommit=True) as owner:
             assert owner.execute(
-                "SELECT pg_try_advisory_lock(hashtext('daily-import'))"
+                "SELECT pg_try_advisory_lock(hashtext('daily-import:workday'))"
             ).fetchone()[0]
             with patch.dict(persistence.os.environ, {"DATABASE_URL": dsn}):
                 try:
                     persistence.run(args)
                 except SystemExit as exc:
-                    assert "another daily import is already running" in str(exc)
+                    assert "already running for workday" in str(exc)
                 else:
                     raise AssertionError("a concurrent daily run must be rejected")
+
+
+def test_ats_scope_can_select_every_provider_except_workday():
+    selected = persistence._ats_list("all,-workday")
+    assert "workday" not in selected
+    assert set(selected) == set(persistence.ATS_NAMES) - {"workday"}
+
+
+def test_daily_disjoint_ats_scopes_can_hold_locks_together():
+    with _temporary_postgres() as dsn:
+        with psycopg.connect(dsn, autocommit=True) as owner:
+            assert owner.execute(
+                "SELECT pg_try_advisory_lock(hashtext('daily-import:workday'))"
+            ).fetchone()[0]
+            args = argparse.Namespace(daily=True, ats="ashby")
+            with patch.dict(persistence.os.environ, {"DATABASE_URL": dsn}):
+                with patch.object(persistence, "_run", return_value=0) as run_import:
+                    assert persistence.run(args) == 0
+                    run_import.assert_called_once_with(args)
 
 
 def test_daily_failure_threshold_allows_at_least_98_percent_success():
