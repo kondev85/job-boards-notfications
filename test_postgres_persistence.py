@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import getpass
 import argparse
+import csv
 import json
 import shutil
 import socket
@@ -35,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 import job_boards
 import postgres_persistence as persistence
 import prune_old_job_descriptions as description_cleanup
+import export_match_reports as match_reports
 
 
 def _with_fetch(payload, fn):
@@ -2786,6 +2788,198 @@ def test_global_shortlist_merges_only_completed_scope_runs_and_preserves_sources
                    WHERE run_id IN (%s,%s) AND is_recommended IS TRUE""",
                 (non_workday["run_id"], workday["run_id"]),
             ).fetchone()[0] == 4
+
+
+def test_recommendation_exports_keep_global_and_source_runs_separate():
+    tmp_path = Path(tempfile.mkdtemp(prefix="recommendation-export-test-"))
+    with _temporary_postgres() as dsn:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(persistence.SCHEMA_SQL)
+            user_id = _recommendation_fixture(
+                conn,
+                [
+                    ("old-source", "Older Source Role", "OldCo", 80),
+                    ("source-first", "Latest Source First", "FirstCo", 95),
+                    ("source-second", "Latest Source Second", "SecondCo", 90),
+                    ("incomplete-source", "Incomplete Source Role", "PartialCo", 99),
+                    ("global-first", "Global First", "GlobalOne", 96),
+                    ("global-second", "Global Second", "GlobalTwo", 91),
+                    ("stale-global", "Stale Profile Role", "StaleCo", 100),
+                ],
+            )
+            current_profile_hash = conn.execute(
+                "SELECT profile_source_hash FROM users WHERE user_id=%s",
+                (user_id,),
+            ).fetchone()[0]
+            now = datetime.now(timezone.utc)
+
+            def add_daily_run(status, days_ago):
+                return conn.execute(
+                    """INSERT INTO daily_import_runs
+                       (ats_scope,published_after,status,completed_at,board_count)
+                       VALUES (ARRAY['ashby'],%s,%s,
+                               CASE WHEN %s='running' THEN NULL ELSE now() END,1)
+                       RETURNING import_run_id""",
+                    (
+                        now - timedelta(days=days_ago),
+                        status,
+                        status,
+                    ),
+                ).fetchone()[0]
+
+            def add_recommendation_run(
+                *,
+                run_kind,
+                run_hash,
+                created_at,
+                external_ids,
+                daily_run_id=None,
+                profile_hash=None,
+            ):
+                run_id = conn.execute(
+                    """INSERT INTO profile_recommendation_runs (
+                           user_id,run_kind,daily_import_run_id,profile_source_hash,
+                           candidate_floor,top_n,candidate_count,shortlist_hash,
+                           model_name,model_version,created_at
+                       ) VALUES (%s,%s,%s,%s,70,10,%s,%s,'fixture','v1',%s)
+                       RETURNING run_id""",
+                    (
+                        user_id,
+                        run_kind,
+                        daily_run_id,
+                        profile_hash or current_profile_hash,
+                        len(external_ids),
+                        run_hash,
+                        created_at,
+                    ),
+                ).fetchone()[0]
+                for rank, external_id in enumerate(external_ids, start=1):
+                    job_id = conn.execute(
+                        "SELECT job_id FROM jobs WHERE external_id=%s",
+                        (external_id,),
+                    ).fetchone()[0]
+                    conn.execute(
+                        """INSERT INTO profile_recommendation_items (
+                               run_id,user_id,job_id,job_source_hash,prompt_version,
+                               gemini_model,final_fit_score,final_rank,
+                               final_recommendation,is_recommended,reviewed_at
+                           ) VALUES (%s,%s,%s,'fixture-job','v1','fixture',
+                                     %s,%s,'strong_match',TRUE,%s)""",
+                        (run_id, user_id, job_id, 100 - rank, rank, now),
+                    )
+                return run_id
+
+            completed_old = add_daily_run("completed", 4)
+            completed_latest = add_daily_run("completed_with_errors", 2)
+            still_running = add_daily_run("running", 1)
+            add_recommendation_run(
+                run_kind="source",
+                run_hash="source-old",
+                created_at=now - timedelta(days=4),
+                daily_run_id=completed_old,
+                external_ids=["old-source"],
+            )
+            latest_source_id = add_recommendation_run(
+                run_kind="source",
+                run_hash="source-latest",
+                created_at=now - timedelta(days=2),
+                daily_run_id=completed_latest,
+                external_ids=["source-first", "source-second"],
+            )
+            add_recommendation_run(
+                run_kind="source",
+                run_hash="source-incomplete",
+                created_at=now - timedelta(days=1),
+                daily_run_id=still_running,
+                external_ids=["incomplete-source"],
+            )
+            add_recommendation_run(
+                run_kind="global",
+                run_hash="global-old-current-profile",
+                created_at=now - timedelta(days=2),
+                external_ids=["global-second"],
+            )
+            latest_global_id = add_recommendation_run(
+                run_kind="global",
+                run_hash="global-latest-current-profile",
+                created_at=now - timedelta(days=1),
+                external_ids=["global-first", "global-second"],
+            )
+            add_recommendation_run(
+                run_kind="global",
+                run_hash="global-newer-stale-profile",
+                created_at=now,
+                external_ids=["stale-global"],
+                profile_hash="stale-profile",
+            )
+
+        with patch.dict(match_reports.os.environ, {"DATABASE_URL": dsn}), patch.object(
+            match_reports, "ROOT", tmp_path
+        ), patch.object(match_reports, "REPORTS_DIR", tmp_path):
+            assert match_reports._export_recommendations(ats="ashby") == 2
+            source_csv_path, source_json_path = match_reports._recommendation_report_paths(
+                "ashby"
+            )
+            source_csv_before = source_csv_path.read_bytes()
+            source_json_before = source_json_path.read_bytes()
+
+            assert match_reports._export_recommendations() == 2
+            all_source_csv_path, all_source_json_path = (
+                match_reports._recommendation_report_paths()
+            )
+            all_source_csv_before = all_source_csv_path.read_bytes()
+            all_source_json_before = all_source_json_path.read_bytes()
+
+            assert match_reports._export_recommendations(global_shortlist=True) == 2
+            global_csv_path, global_json_path = match_reports._recommendation_report_paths(
+                global_shortlist=True
+            )
+
+        source_json = json.loads(source_json_path.read_text(encoding="utf-8"))
+        all_source_json = json.loads(
+            all_source_json_path.read_text(encoding="utf-8")
+        )
+        global_json = json.loads(global_json_path.read_text(encoding="utf-8"))
+        assert [row["title"] for row in source_json] == [
+            "Latest Source First",
+            "Latest Source Second",
+        ]
+        assert {row["run_id"] for row in source_json} == {latest_source_id}
+        assert [row["title"] for row in all_source_json] == [
+            "Latest Source First",
+            "Latest Source Second",
+        ]
+        assert {row["run_id"] for row in all_source_json} == {latest_source_id}
+        assert [row["title"] for row in global_json] == [
+            "Global First",
+            "Global Second",
+        ]
+        assert {row["run_id"] for row in global_json} == {latest_global_id}
+
+        def csv_roles(path):
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                return [
+                    (row["rank"], row["run_id"], row["title"])
+                    for row in csv.DictReader(handle)
+                ]
+
+        assert csv_roles(source_csv_path) == [
+            ("1", str(latest_source_id), "Latest Source First"),
+            ("2", str(latest_source_id), "Latest Source Second"),
+        ]
+        assert csv_roles(all_source_csv_path) == [
+            ("1", str(latest_source_id), "Latest Source First"),
+            ("2", str(latest_source_id), "Latest Source Second"),
+        ]
+        assert csv_roles(global_csv_path) == [
+            ("1", str(latest_global_id), "Global First"),
+            ("2", str(latest_global_id), "Global Second"),
+        ]
+        assert source_csv_path.read_bytes() == source_csv_before
+        assert source_json_path.read_bytes() == source_json_before
+        assert all_source_csv_path.read_bytes() == all_source_csv_before
+        assert all_source_json_path.read_bytes() == all_source_json_before
+        shutil.rmtree(tmp_path)
 
 
 def test_workplace_change_rejects_existing_match():

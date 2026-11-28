@@ -309,6 +309,10 @@ def _export_recommendations(
                  )
                {latest_run_order}"""
             )
+    latest_run_select = latest_run_select.format(
+        latest_run_filter=latest_run_filter,
+        latest_run_order=latest_run_order,
+    )
     query = """
         WITH latest_run AS (
             {latest_run_select}
@@ -355,8 +359,6 @@ def _export_recommendations(
         LIMIT %s
     """.format(
         ats_clause=ats_clause,
-        latest_run_filter=latest_run_filter,
-        latest_run_order=latest_run_order,
         latest_run_select=latest_run_select,
     )
     with psycopg.connect(dsn) as conn:
